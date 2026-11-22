@@ -105,7 +105,8 @@ export class AdminMarketActions {
 
     await this.prisma.asset.update({
       where: { id: action.assetId },
-      data: { currentPrice: newPrice, closePrice: newPrice },
+      // 11-22: openPrice acompanha (referencia do teto diario do motor, dailyHardCap.ts)
+      data: { currentPrice: newPrice, closePrice: newPrice, openPrice: newPrice },
     })
 
     this.engine.adjustPrice(action.assetId, newPrice, { adminId: action.adminId, reason: action.reason })

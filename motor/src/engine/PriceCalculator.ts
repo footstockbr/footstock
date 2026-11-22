@@ -32,6 +32,7 @@ import { L8_VelocityCap } from './layers/L8_VelocityCap'
 import { L9_DailyVolTarget } from './layers/L9_DailyVolTarget'
 import { L10_CircuitBreaker } from './layers/L10_CircuitBreaker'
 import { correlationLayer } from './CorrelationLayer'
+import { applyDailyHardCap } from './dailyHardCap'
 import {
   NUDGE_TICKS,
   NUDGE_DELTA,
@@ -260,12 +261,21 @@ export class PriceCalculator {
     const combinedDelta = velocityCapOn
       ? this.l8.applyCap(cappedDelta + correlationDelta, state.currentPrice, params.maxTickChange)
       : cappedDelta + correlationDelta
-    const brakedDelta = this._applyApproachBrake(combinedDelta, state, params)
+    // 11-22: teto diario absoluto vs openPrice (dailyHardCap.ts) aplicado DEPOIS do
+    // freio. Noticia nao fura este teto, entao a re-ancora de retomada do CB por
+    // noticia nao empilha mais de +-cap por dia. Atribuido na mesma linha do freio
+    // (camada de controle) para nao exigir rotulo novo no Next.
+    const approachBrakedDelta = this._applyApproachBrake(combinedDelta, state, params)
+    const brakedDelta = this._applyDailyHardCap(approachBrakedDelta, state, params)
     if (brakedDelta !== combinedDelta) {
       layerResults.push({
         layer: 'L9_5_ApproachBrake',
         deltaPrice: brakedDelta - combinedDelta,
-        metadata: { combinedDelta, brakedDelta },
+        metadata: {
+          combinedDelta,
+          brakedDelta,
+          dailyHardCap: brakedDelta !== approachBrakedDelta ? 1 : 0,
+        },
       })
     }
 
@@ -282,10 +292,14 @@ export class PriceCalculator {
       ? (velocityCapOn ? this.l8.applyCap(engineDelta, state.currentPrice, params.maxTickChange) : engineDelta)
       : cappedDelta
     const brakedEngineDelta = agentDelta !== 0
-      ? this._applyApproachBrake(
-          velocityCapOn
-            ? this.l8.applyCap(cappedEngineDelta + correlationDelta, state.currentPrice, params.maxTickChange)
-            : cappedEngineDelta + correlationDelta,
+      ? this._applyDailyHardCap(
+          this._applyApproachBrake(
+            velocityCapOn
+              ? this.l8.applyCap(cappedEngineDelta + correlationDelta, state.currentPrice, params.maxTickChange)
+              : cappedEngineDelta + correlationDelta,
+            state,
+            params,
+          ),
           state,
           params,
         )
@@ -359,6 +373,17 @@ export class PriceCalculator {
     else factor = 1
 
     return delta * factor
+  }
+
+  /**
+   * 11-22 — teto diario absoluto relativo a openPrice (ver dailyHardCap.ts).
+   * Diferente do freio, NAO isenta noticia: e justamente a noticia que furava a
+   * banda e alimentava a catraca da re-ancora de retomada. Desligado junto com o
+   * CB (toggle admin circuitBreakerEnabled=false), coerente com o freio.
+   */
+  private _applyDailyHardCap(delta: number, state: AssetState, params?: ClusterParams): number {
+    if (params?.circuitBreakerEnabled === false) return delta
+    return applyDailyHardCap(delta, state.currentPrice, state.openPrice)
   }
 
   /**

@@ -31,6 +31,7 @@ import { SentimentCycle } from './SentimentCycle'
 import { CLUB_STATE_BY_TICKER } from '../microstructure/clubStates'
 import type { PreviousTickDelta } from '../types/motor.types'
 import { NUDGE_MIN_PRICE } from './nudge-constants'
+import { resolveWarmStartOpenPrice } from './dailyHardCap'
 import { deriveAgentQuotes } from './agent-quotes'
 import { NEWS_IMPACT_DURATION_TICKS } from '../contracts/news-inject-contract'
 // TODO:REMOVE debug instrumentation (loop 06-17-motor-footstock-correcoes-variacoes / T0.1)
@@ -714,7 +715,10 @@ export class MarketEngine {
         cluster: asset.cluster as AssetState['cluster'],
         state: CLUB_STATE_BY_TICKER[asset.ticker] ?? '',
         currentPrice: currentPriceNum,
-        openPrice: currentPriceNum,
+        // 11-22: a abertura do dia sobrevive ao restart quando o preco vivo ainda esta
+        // dentro da banda do teto diario (dailyHardCap.ts). Re-ancorar em currentPrice
+        // a cada restart abria mais `cap` de espaco no mesmo dia (mesma classe do T4.2).
+        openPrice: resolveWarmStartOpenPrice(Number(asset.openPrice), currentPriceNum, recoveryPrice),
         highPrice: currentPriceNum,
         lowPrice: currentPriceNum,
         // T4.2: warm start NÃO re-ancora a âncora do CB em currentPrice — adota o
@@ -1557,6 +1561,11 @@ export class MarketEngine {
     this.pendingAdminAdjustments.set(assetId, pending)
     state.currentPrice = newPrice
     state.closePrice = newPrice  // Reset âncora para evitar circuit breaker imediato
+    // 11-22: o ajuste admin e uma referencia nova tambem para o teto diario
+    // (dailyHardCap.ts, relativo a openPrice). Sem isto, um ajuste para longe da
+    // abertura deixaria o preco fora da banda e o teto so aceitaria movimentos DE
+    // VOLTA para o preco antigo (ex.: corrigir URU3 258 -> 40 e ele subir de novo).
+    state.openPrice = newPrice
   }
 
   async haltAll(): Promise<number> {
