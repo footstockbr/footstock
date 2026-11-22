@@ -22,8 +22,7 @@ export const PLAN_COLORS: Record<PlanType, string> = {
 };
 
 // FIX-12: strings de preço DERIVADAS da SSoT `PLAN_AMOUNTS_CENTS` — nunca
-// hardcodar. Alinha display ao valor cobrado (corrige LENDA, que era exibido
-// como "R$ 1,00" mas é cobrado R$ 1,20).
+// hardcodar. Alinha display ao valor cobrado.
 export const PLAN_PRICES: Record<PlanType, string> = {
   [PlanType.JOGADOR]: "Grátis",
   [PlanType.CRAQUE]: `${formatBRLFromCents(PLAN_AMOUNTS_CENTS.CRAQUE.monthly)}/mês`,
