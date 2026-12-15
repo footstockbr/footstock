@@ -5,7 +5,7 @@ const isDev = process.env.NODE_ENV === 'development'
 
 const sentryIngestHost = process.env.SENTRY_INGEST_HOST ?? 'https://ingest.sentry.io'
 
-// Origem do EventSource de market ticks (useMarketTick / useAllMarketTicks).
+// Origem do SSE compartilhado de cotações.
 // Precisa estar no connect-src do CSP senao o browser bloqueia a conexao SSE.
 const streamHost = process.env.NEXT_PUBLIC_STREAM_URL ?? 'https://stream.footstock.com.br'
 

@@ -1,43 +1,39 @@
-'use client'
+import type { PlanType } from '@/types'
 
-/**
- * NXAUTH-04B — client helper para o token bridge Auth.js → motor.
- *
- * Usado pelos hooks SSE (useMarketTick, useAllMarketTicks) para obter um JWT
- * HS256 minted pelo `/api/v1/motor/token` a partir da sessão Auth.js.
- *
- * Refresh: agenda um callback ~60s antes do `expiresAt` (TTL = 5min, refresh
- * a cada ~4min). Mínimo de 5s para evitar tight loop em casos patológicos.
- */
-
-interface MotorTokenResponse {
+export interface MotorToken {
   token: string
   expiresAt: number
-  ttlSeconds: number
+  subject: string
+  planType: PlanType
 }
 
-const REFRESH_LEAD_TIME_MS = 60 * 1000
-const MIN_REFRESH_DELAY_MS = 5 * 1000
+export class MarketStreamHttpError extends Error {
+  readonly status: number
+  readonly retryAfterMs: number
 
-export async function fetchMotorToken(): Promise<MotorTokenResponse | null> {
-  try {
-    const res = await fetch('/api/v1/motor/token', {
-      method: 'GET',
-      credentials: 'include',
-      cache: 'no-store',
-    })
-    if (!res.ok) return null
-    return (await res.json()) as MotorTokenResponse
-  } catch {
-    return null
+  constructor(response: Response) {
+    super('Serviço de cotações indisponível.')
+    this.status = response.status
+    const retryAfter = response.headers.get('Retry-After')
+    const seconds = retryAfter === null ? 0 : Number(retryAfter)
+    const delay = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retryAfter ?? '') - Date.now()
+    this.retryAfterMs = Number.isFinite(delay) ? Math.max(0, delay) : 0
   }
 }
 
-export function scheduleMotorTokenRefresh(
-  expiresAtSeconds: number,
-  onRefresh: () => void,
-): ReturnType<typeof setTimeout> {
-  const expiresAtMs = expiresAtSeconds * 1000
-  const delay = Math.max(MIN_REFRESH_DELAY_MS, expiresAtMs - Date.now() - REFRESH_LEAD_TIME_MS)
-  return setTimeout(onRefresh, delay)
+export async function fetchMotorToken(signal: AbortSignal): Promise<MotorToken> {
+  const response = await fetch('/api/v1/motor/token', {
+    credentials: 'same-origin',
+    cache: 'no-store',
+    signal,
+  })
+  if (!response.ok) throw new MarketStreamHttpError(response)
+
+  const token = await response.json() as MotorToken
+  if (typeof token.token !== 'string' || !token.token || !Number.isSafeInteger(token.expiresAt)
+    || typeof token.subject !== 'string' || !token.subject
+    || !['JOGADOR', 'CRAQUE', 'LENDA'].includes(token.planType)) {
+    throw new Error('Credencial de streaming inválida.')
+  }
+  return token
 }

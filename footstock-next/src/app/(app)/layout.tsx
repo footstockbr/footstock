@@ -5,6 +5,7 @@ import { DesktopSidebar } from "@/components/shared/desktop-sidebar";
 import { AdminRouteGuard } from "@/components/shared/admin-route-guard";
 import { PushSyncBootstrap } from "@/components/shared/push-sync-bootstrap";
 import { MotorStatusProvider } from "@/contexts/motor-status-context";
+import { MarketStreamProvider } from "@/contexts/market-stream-context";
 import { MotorOfflineBanner } from "@/components/market/motor-offline-banner";
 import { CancellationLockBannerLoader } from "@/components/subscription/CancellationLockBannerLoader";
 import { OnboardingTour } from "@/components/onboarding/OnboardingTour";
@@ -38,7 +39,7 @@ export default function AppLayout({ children }: { children: ReactNode }) {
             className="flex-1"
             tabIndex={-1}
           >
-            {children}
+            <MarketStreamProvider>{children}</MarketStreamProvider>
           </main>
 
           {/* Rodape consistente no shell autenticado (antes so existia no layout publico).

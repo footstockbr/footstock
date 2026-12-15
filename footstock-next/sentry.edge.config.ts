@@ -1,4 +1,5 @@
 import * as Sentry from '@sentry/nextjs'
+import { redactMarketStreamRequest } from './src/lib/monitoring/market-stream-redaction'
 
 Sentry.init({
   dsn: process.env.SENTRY_DSN,
@@ -6,6 +7,7 @@ Sentry.init({
   tracesSampleRate: process.env.NODE_ENV === 'production' ? 0.05 : 1.0,
 
   beforeSend(event) {
+    redactMarketStreamRequest(event.request)
     // Strip PII from exception messages
     if (event.exception?.values) {
       event.exception.values = event.exception.values.map(ex => {
@@ -41,6 +43,11 @@ Sentry.init({
       delete event.user.ip_address
     }
 
+    return event
+  },
+
+  beforeSendTransaction(event) {
+    redactMarketStreamRequest(event.request)
     return event
   },
 })

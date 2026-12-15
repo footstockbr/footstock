@@ -8,7 +8,7 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { useAllMarketTicks } from "@/hooks/useAllMarketTicks";
 import { useBalance } from "@/hooks/useBalance";
 import { useAnalytics } from "@/hooks/useAnalytics";
-import { classifyTrend, type TrendDirection } from "@/lib/market/trend";
+import { classifyTrend } from "@/lib/market/trend";
 
 type Division = "SERIE_A" | "SERIE_B";
 type TrendFilter = "positive" | "stable" | "negative";
@@ -24,7 +24,7 @@ export function MarketPageClient() {
   const trackedRef = useRef(false);
 
   // Preços em tempo real via SSE (substitui valores do fetch inicial)
-  const { ticks: tickMap, isBuffering, isOffline, error: streamError } = useAllMarketTicks();
+  const { ticks: tickMap, isBuffering, isOffline, error: streamError, reconnect } = useAllMarketTicks();
   // T-019: saldo zero bloqueia compras
   const { fsBalance } = useBalance();
   const isBalanceZero = fsBalance !== null && fsBalance <= 0;
@@ -178,7 +178,7 @@ export function MarketPageClient() {
       {/* T-019: banner saldo zerado — visivel no topo da tela de mercado */}
       {isBalanceZero && (
         <div
-          role="alert"
+          role="status"
           data-testid="market-balance-zero-banner"
           className="flex items-center gap-2 text-sm text-[#F6465D] bg-[rgba(246,70,93,.08)] border-b border-[rgba(246,70,93,.2)] px-4 py-2.5"
         >
@@ -275,7 +275,10 @@ export function MarketPageClient() {
           data-testid="market-error-state"
           className="mx-4 mt-4 rounded-lg border border-[#F6465D]/30 bg-[#F6465D]/10 px-4 py-3 text-sm text-[#F6465D]"
         >
-          Erro ao conectar ao streaming de mercado. Tente recarregar a página.
+          {streamError.message}{" "}
+          <button type="button" onClick={reconnect} className="text-[#F0B90B] underline">
+            Verificar conexão
+          </button>
         </div>
       )}
       {isOffline && !streamError && (

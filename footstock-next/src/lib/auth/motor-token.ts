@@ -9,7 +9,6 @@ export const MOTOR_TOKEN_TTL_SECONDS = 5 * 60
 
 export interface MotorTokenPayload {
   sub: string
-  email?: string
   planType: PlanType
 }
 
@@ -29,7 +28,7 @@ export async function mintMotorToken(payload: MotorTokenPayload): Promise<Minted
   const issuedAt = Math.floor(Date.now() / 1000)
   const expiresAt = issuedAt + MOTOR_TOKEN_TTL_SECONDS
 
-  const jwtBuilder = new SignJWT({ planType: payload.planType, ...(payload.email ? { email: payload.email } : {}) })
+  const jwtBuilder = new SignJWT({ planType: payload.planType })
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setSubject(payload.sub)
     .setIssuedAt(issuedAt)

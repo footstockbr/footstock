@@ -34,7 +34,7 @@ interface OrderBookProps {
 }
 
 export function OrderBook({ ticker }: OrderBookProps) {
-  const { tick, isTimedOut } = useMarketTickTimeout(ticker)
+  const { tick, isTimedOut, isBuffering, error, reconnect } = useMarketTickTimeout(ticker)
 
   const { data: book, isLoading } = useSWR<OrderBookSnapshot>(
     ticker,
@@ -44,23 +44,6 @@ export function OrderBook({ ticker }: OrderBookProps) {
 
   // Preço ao vivo do SSE; fallback para snapshot do DB
   const livePrice = tick?.lastPrice ?? book?.lastPrice ?? 0
-
-  if (isTimedOut) {
-    return (
-      <div className="flex flex-col items-center justify-center gap-2 p-4 text-center">
-        <span className="inline-block w-2 h-2 rounded-full bg-[#F6465D]" />
-        <p className="text-sm text-[#929AA5]">
-          Conexão com o mercado perdida. Reconectando...
-        </p>
-        <button
-          onClick={() => window.location.reload()}
-          className="text-xs text-[#F0B90B] underline"
-        >
-          Reconectar
-        </button>
-      </div>
-    )
-  }
 
   if (isLoading || !book) {
     return (
@@ -89,7 +72,12 @@ export function OrderBook({ ticker }: OrderBookProps) {
   const spreadDisplay = book.spread.toFixed(2)
   const spreadPct = book.spreadPct.toFixed(2)
 
-  const isLive = !!tick
+  const isLive = tick?.state === 'LIVE' && !isTimedOut && !error
+  const priceStatus = isBuffering ? 'Cotação em aquecimento'
+    : isTimedOut || error ? 'Cotação desatualizada'
+    : isLive ? 'Ao vivo'
+    : tick?.delayed ? 'Cotação com atraso'
+    : 'Última atualização'
   const bestBid = bids[0]?.price ?? livePrice * 0.999
   const bestAsk = asks[0]?.price ?? livePrice * 1.001
 
@@ -99,15 +87,23 @@ export function OrderBook({ ticker }: OrderBookProps) {
       <div className="flex items-center gap-1.5 px-2 py-1 text-xs">
         <span
           className={`inline-block w-2 h-2 rounded-full ${isLive ? 'bg-[#2EBD85]' : 'bg-[#f59e0b]'}`}
-          aria-label={isLive ? 'Preço ao vivo' : 'Preço do banco de dados'}
+          aria-hidden="true"
         />
         <span className="text-[#929AA5]">
-          {isLive ? 'Ao vivo' : 'Última atualização'}
+          {priceStatus}
         </span>
         <span className="ml-auto font-mono text-[#EAECEF]">
           FS${livePrice.toFixed(2)}
         </span>
       </div>
+      {error && (
+        <div className="px-2 pb-2 text-xs text-[#929AA5]" role="status">
+          {error.message}{' '}
+          <button type="button" onClick={reconnect} className="text-[#F0B90B] underline">
+            Verificar conexão
+          </button>
+        </div>
+      )}
 
       {book.orderCount === 0 ? (
         // Livro vazio — estado válido no início da operação

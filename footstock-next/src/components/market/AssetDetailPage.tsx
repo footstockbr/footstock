@@ -4,7 +4,7 @@ import dynamic from 'next/dynamic'
 import { useState, useRef, useEffect } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { IChartApi, type Range, type Time } from 'lightweight-charts'
-import { Lock, Info } from 'lucide-react'
+import { Info } from 'lucide-react'
 import { GlossaryInfoIcon } from '@/components/ui/glossary-info-icon'
 import { ClubCrest } from '@/components/market/ClubCrest'
 import { useMarketTick } from '@/hooks/useMarketTick'
@@ -81,7 +81,7 @@ interface AssetDetailPageProps {
 }
 
 export function AssetDetailPage({ asset, allAssets = [] }: AssetDetailPageProps) {
-  const { tick } = useMarketTick(asset.ticker)
+  const { tick, isBuffering, isOffline } = useMarketTick(asset.ticker)
   const [currentPeriod, setCurrentPeriod] = useState<ChartPeriod>('1H')
   const [orderFormOpen, setOrderFormOpen] = useState<{ side: 'BUY' | 'SELL' } | null>(null)
   const [shortFormOpen, setShortFormOpen] = useState(false)
@@ -194,6 +194,9 @@ export function AssetDetailPage({ asset, allAssets = [] }: AssetDetailPageProps)
               <Info className="w-3 h-3 text-[#707A8A]" />
             </span>
           </p>
+          {(isOffline || (tick?.isStale && !isBuffering)) && (
+            <p role="status" className="text-xs text-[#929AA5]">Cotação desatualizada</p>
+          )}
           <p
             className={`text-xs font-mono flex items-center gap-1 justify-end ${
               change24h >= 0 ? 'text-[#2EBD85]' : 'text-[#F6465D]'

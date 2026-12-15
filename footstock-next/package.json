@@ -38,6 +38,7 @@
     "clsx": "^2.1.1",
     "date-fns": "^4.1.0",
     "date-fns-tz": "^3.2.0",
+    "eventsource-parser": "^3.1.1",
     "ioredis": "^5.10.1",
     "jose": "^6.2.2",
     "jszip": "^3.10.1",

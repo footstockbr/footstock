@@ -1,236 +1,277 @@
-/**
- * @jest-environment jsdom
- */
-import React from 'react'
-import { renderHook, act, waitFor } from '@testing-library/react'
+/** @jest-environment jsdom */
+import { ReadableStream } from 'node:stream/web'
+import { TextDecoder, TextEncoder } from 'node:util'
+import { act, renderHook, waitFor } from '@testing-library/react'
+import { MarketStreamProvider } from '@/contexts/market-stream-context'
 import { useAllMarketTicks } from '@/hooks/useAllMarketTicks'
 import { useMarketTick } from '@/hooks/useMarketTick'
-import { fetchMotorToken } from '@/lib/motor-token-client'
 
-jest.mock('@/lib/motor-token-client', () => ({
-  fetchMotorToken: jest.fn(),
-  scheduleMotorTokenRefresh: jest.fn(),
-}))
+const originalFetch = global.fetch
+const originalDecoder = global.TextDecoder
+const encoder = new TextEncoder()
 
-class MockEventSource {
-  static instances: MockEventSource[] = []
-  url = ''
-  onopen: (() => void) | null = null
-  onmessage: ((event: MessageEvent) => void) | null = null
-  onerror: (() => void) | null = null
-  readyState = 0
-  closed = false
-
-  constructor(url: string) {
-    this.url = url
-    MockEventSource.instances.push(this)
-  }
-
-  close() {
-    this.closed = true
-  }
-
-  emitMessage(data: unknown) {
-    if (this.onmessage) {
-      this.onmessage(new MessageEvent('message', { data: JSON.stringify(data) }))
-    }
-  }
-
-  emitError() {
-    if (this.onerror) {
-      this.onerror()
-    }
-  }
-
-  emitOpen() {
-    if (this.onopen) {
-      this.onopen()
-    }
+function fakeStream(signal: AbortSignal) {
+  let controller!: ReadableStreamDefaultController<Uint8Array>
+  const body = new ReadableStream<Uint8Array>({ start(c) { controller = c } })
+  signal.addEventListener('abort', () => controller.error(new Error('aborted')), { once: true })
+  return {
+    signal,
+    response: { ok: true, headers: { get: (): string => 'text/event-stream' }, body },
+    push(data: string) { controller.enqueue(encoder.encode(data)) },
+    pushBytes(bytes: Uint8Array) { controller.enqueue(bytes) },
+    end() { controller.close() },
   }
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-global.EventSource = MockEventSource as any
+function tick(ticker: string, price: number | null, state = 'LIVE', extra: object = {}) {
+  return {
+    ticker, price, state, timestamp: Date.now() - 3_600_000,
+    changePercent: 1.5, delayed: state !== 'LIVE', delayMs: state === 'LIVE' ? 0 : 3_600_000,
+    snapshotAgeMs: state === 'LIVE' ? 0 : 3_600_000, ...extra,
+  }
+}
 
-describe('market stream hooks', () => {
+function frame(...ticks: ReturnType<typeof tick>[]) {
+  return `data: ${JSON.stringify({ type: 'TICK', ticks })}\n\n`
+}
+
+describe('stream de mercado compartilhado', () => {
+  let streams: ReturnType<typeof fakeStream>[]
+  let fetchMock: jest.Mock
+  let failures: number[]
+  let bridgeStatus: number
+  let planType: string
+  let subject: string
+
   beforeEach(() => {
-    MockEventSource.instances = []
-    ;(fetchMotorToken as jest.Mock).mockResolvedValue({ token: 'tok', expiresAt: Date.now() + 60_000 })
+    global.TextDecoder = TextDecoder as typeof global.TextDecoder
+    streams = []
+    failures = []
+    bridgeStatus = 200
+    subject = 'user-1'
+    planType = 'LENDA'
+    fetchMock = jest.fn(async (input: string, options: RequestInit) => {
+      if (input === '/api/v1/motor/token') {
+        return {
+          ok: bridgeStatus === 200,
+          status: bridgeStatus,
+          headers: { get: (): null => null },
+          json: async () => ({
+            token: 'bridge-token', expiresAt: Math.floor(Date.now() / 1000) + 300, subject, planType,
+          }),
+        }
+      }
+      const failure = failures.shift()
+      if (failure) return { ok: false, status: failure, headers: { get: (): string | null => failure === 429 ? '15' : null } }
+      const stream = fakeStream(options.signal!)
+      streams.push(stream)
+      return stream.response
+    })
+    global.fetch = fetchMock
   })
 
   afterEach(() => {
-    jest.clearAllMocks()
+    jest.useRealTimers()
+    global.fetch = originalFetch
+    global.TextDecoder = originalDecoder
   })
 
-  function tickPayload(ticks: unknown[]) {
-    return { type: 'TICK', timestamp: Date.now(), ticks }
-  }
+  test('lista, detalhe e ordem usam uma requisição Bearer e liberam a conexão ao desmontar', async () => {
+    const { result, rerender, unmount } = renderHook(({ ticker }) => ({
+      list: useAllMarketTicks(),
+      detail: useMarketTick(ticker),
+      order: useMarketTick(ticker),
+    }), { wrapper: MarketStreamProvider, initialProps: { ticker: 'PETR4' } })
 
-  describe('useAllMarketTicks', () => {
-    test('inicializa em connecting e transita para open', async () => {
-      const { result } = renderHook(() => useAllMarketTicks())
-      expect(result.current.connectionState).toBe('connecting')
+    await waitFor(() => expect(result.current.list.connectionState).toBe('open'))
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(fetchMock).toHaveBeenLastCalledWith(expect.stringMatching(/\/stream\/market$/), expect.objectContaining({
+      headers: { Authorization: 'Bearer bridge-token', Accept: 'text/event-stream' },
+      credentials: 'omit',
+    }))
+    const [stream] = streams
+    await act(async () => stream.push(frame(tick('PETR4', 29), tick('FLA3', 30))))
+    expect(result.current.order.tick?.lastPrice).toBe(29)
+    expect(result.current.list.ticks.PETR4.lastPrice).toBe(29)
+    rerender({ ticker: 'FLA3' })
+    expect(result.current.detail.tick?.lastPrice).toBe(30)
+    expect(streams).toHaveLength(1)
+    unmount()
+    expect(stream.signal.aborted).toBe(true)
+  })
 
-      await waitFor(() => expect(MockEventSource.instances.length).toBe(1))
-      act(() => MockEventSource.instances[0].emitOpen())
-      expect(result.current.connectionState).toBe('open')
+  test('remonta em Strict Mode sem manter tentativa anterior', async () => {
+    const { result } = renderHook(() => useMarketTick('PETR4'), {
+      wrapper: MarketStreamProvider, reactStrictMode: true,
     })
+    await waitFor(() => expect(result.current.connectionState).toBe('open'))
+    expect(streams).toHaveLength(1)
+  })
 
-    test('atualiza mapa com tick LIVE e metadados', async () => {
-      const { result } = renderHook(() => useAllMarketTicks())
-      await waitFor(() => expect(MockEventSource.instances.length).toBe(1))
-      const es = MockEventSource.instances[0]
-      act(() => es.emitOpen())
-
-      act(() =>
-        es.emitMessage(
-          tickPayload([
-            {
-              ticker: 'PETR4',
-              state: 'LIVE',
-              delayed: false,
-              delayMs: 0,
-              price: 29.0,
-              changePercent: 1.5,
-              timestamp: Date.now(),
-              snapshotAgeMs: 0,
-              isHalted: false,
-            },
-          ])
-        )
-      )
-
-      await waitFor(() => expect(result.current.ticks['PETR4']).toBeDefined())
-      expect(result.current.ticks['PETR4']).toMatchObject({
-        lastPrice: 29.0,
-        change24h: 1.5,
-        state: 'LIVE',
-        delayed: false,
-        delayMs: 0,
-        isStale: false,
-      })
+  test('interpreta UTF-8 e frames fragmentados, preservando preço permitido em BUFFERING', async () => {
+    const { result } = renderHook(() => useMarketTick('PETR4'), { wrapper: MarketStreamProvider })
+    await waitFor(() => expect(streams).toHaveLength(1))
+    const stream = streams[0]
+    const message = 'event: progress\r\ndata: {}\r\n\r\n' + frame(tick('PETR4', 28, 'DELAYED', { haltReason: 'Proteção' }))
+    const chunk = encoder.encode(message)
+    const splitAt = chunk.indexOf(195) + 1
+    await act(async () => {
+      stream.pushBytes(chunk.slice(0, splitAt))
+      stream.pushBytes(chunk.slice(splitAt))
     })
-
-    test('BUFFERING preserva último snapshot e marca stale', async () => {
-      const { result } = renderHook(() => useAllMarketTicks())
-      await waitFor(() => expect(MockEventSource.instances.length).toBe(1))
-      const es = MockEventSource.instances[0]
-      act(() => es.emitOpen())
-
-      act(() =>
-        es.emitMessage(
-          tickPayload([
-            {
-              ticker: 'PETR4',
-              state: 'LIVE',
-              delayed: false,
-              delayMs: 0,
-              price: 29.0,
-              changePercent: 1.5,
-              timestamp: Date.now(),
-              snapshotAgeMs: 0,
-            },
-          ])
-        )
-      )
-      await waitFor(() => expect(result.current.ticks['PETR4']).toBeDefined())
-
-      act(() =>
-        es.emitMessage(
-          tickPayload([
-            {
-              ticker: 'PETR4',
-              state: 'BUFFERING',
-              delayed: true,
-              delayMs: 3_600_000,
-              price: null,
-              changePercent: null,
-              timestamp: null,
-              snapshotAgeMs: null,
-            },
-          ])
-        )
-      )
-
-      await waitFor(() => expect(result.current.isBuffering).toBe(true))
-      expect(result.current.ticks['PETR4']).toMatchObject({
-        lastPrice: 29.0,
-        state: 'BUFFERING',
-        isStale: true,
-      })
+    expect(result.current.tick).toMatchObject({
+      lastPrice: 28, state: 'DELAYED', isStale: false, haltReason: 'Proteção',
     })
+    await act(async () => stream.push(frame(tick('PETR4', null, 'BUFFERING'))))
+    expect(result.current.isBuffering).toBe(true)
+    expect(result.current.tick).toMatchObject({ lastPrice: 28, state: 'BUFFERING', isStale: true })
+  })
 
-    test('múltiplos erros marcam offline', async () => {
-      const { result } = renderHook(() => useAllMarketTicks())
-      await waitFor(() => expect(MockEventSource.instances.length).toBe(1))
-      const es = MockEventSource.instances[0]
+  test('heartbeat mantém conexão, e só novos ticks do ticker renovam a cotação', async () => {
+    jest.useFakeTimers()
+    const { result } = renderHook(() => useMarketTick('PETR4'), { wrapper: MarketStreamProvider })
+    await act(async () => {})
+    const stream = streams[0]
+    await act(async () => stream.push(frame(tick('PETR4', 29))))
+    await act(async () => jest.advanceTimersByTimeAsync(15_000))
+    expect(result.current.tick?.isStale).toBe(false)
+    await act(async () => stream.push(': heartbeat\n\n' + frame(tick('FLA3', 31))))
+    await act(async () => jest.advanceTimersByTimeAsync(30_000))
+    expect(result.current.connectionState).toBe('open')
+    expect(result.current.tick).toMatchObject({ lastPrice: 29, isStale: true })
+    await act(async () => stream.push(frame(tick('PETR4', 30))))
+    expect(result.current.tick).toMatchObject({ lastPrice: 30, isStale: false })
+  })
 
-      act(() => es.emitError())
-      act(() => es.emitError())
-      act(() => es.emitError())
+  test('silêncio total inicia reconexão com uma nova credencial', async () => {
+    jest.useFakeTimers()
+    const { result } = renderHook(() => useMarketTick('PETR4'), { wrapper: MarketStreamProvider })
+    await act(async () => jest.advanceTimersByTimeAsync(45_000))
+    expect(result.current.isOffline).toBe(true)
+    expect(streams[0].signal.aborted).toBe(true)
+    await act(async () => jest.advanceTimersByTimeAsync(1_500))
+    expect(streams).toHaveLength(2)
+    expect(result.current.connectionState).toBe('open')
+  })
 
+  test('rede offline e online recuperam a cotação sem apagar o último valor', async () => {
+    const online = jest.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(true)
+    const { result } = renderHook(() => useMarketTick('PETR4'), { wrapper: MarketStreamProvider })
+    try {
+      await waitFor(() => expect(streams).toHaveLength(1))
+      await act(async () => streams[0].push(frame(tick('PETR4', 29))))
+      online.mockReturnValue(false)
+      act(() => window.dispatchEvent(new Event('offline')))
       expect(result.current.isOffline).toBe(true)
-      expect(result.current.connectionState).toBe('error')
-      expect(result.current.error).toBeInstanceOf(Error)
-    })
+      expect(result.current.tick?.lastPrice).toBe(29)
+      online.mockReturnValue(true)
+      await act(async () => window.dispatchEvent(new Event('online')))
+      expect(result.current.connectionState).toBe('open')
+      expect(streams).toHaveLength(2)
+    } finally {
+      online.mockRestore()
+    }
   })
 
-  describe('useMarketTick', () => {
-    test('retorna tick específico e metadados', async () => {
-      const { result } = renderHook(() => useMarketTick('PETR4'))
-      await waitFor(() => expect(MockEventSource.instances.length).toBe(1))
-      const es = MockEventSource.instances[0]
-      act(() => es.emitOpen())
+  test('renovação limpa snapshots ao mudar de conta ou plano', async () => {
+    jest.useFakeTimers()
+    const { result } = renderHook(() => useMarketTick('PETR4'), { wrapper: MarketStreamProvider })
+    await act(async () => {})
+    const before = streams[0]
+    await act(async () => before.push(frame(tick('PETR4', 29))))
+    subject = 'user-2'
+    planType = 'JOGADOR'
+    await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+    expect(before.signal.aborted).toBe(true)
+    expect(result.current.tick).toBeNull()
+    expect(streams).toHaveLength(2)
+  })
 
-      act(() =>
-        es.emitMessage(
-          tickPayload([
-            { ticker: 'FLM3', state: 'LIVE', delayed: false, delayMs: 0, price: 10, changePercent: 0, timestamp: Date.now(), snapshotAgeMs: 0 },
-            { ticker: 'PETR4', state: 'DELAYED', delayed: true, delayMs: 1_800_000, price: 28.5, changePercent: -0.5, timestamp: Date.now(), snapshotAgeMs: 120_000 },
-          ])
-        )
-      )
+  test('erro transitório no bridge conserva o stream válido na renovação', async () => {
+    jest.useFakeTimers()
+    const { result } = renderHook(() => useMarketTick('PETR4'), { wrapper: MarketStreamProvider })
+    await act(async () => {})
+    bridgeStatus = 503
+    await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+    expect(result.current.connectionState).toBe('open')
+    expect(streams[0].signal.aborted).toBe(false)
+    bridgeStatus = 200
+    await act(async () => jest.advanceTimersByTimeAsync(1_500))
+    expect(streams).toHaveLength(2)
+    expect(streams[0].signal.aborted).toBe(true)
+  })
 
-      await waitFor(() => expect(result.current.tick).not.toBeNull())
-      expect(result.current.tick).toMatchObject({
-        ticker: 'PETR4',
-        lastPrice: 28.5,
-        change24h: -0.5,
-        state: 'DELAYED',
-        delayed: true,
-        delayMs: 1_800_000,
-        snapshotAgeMs: 120_000,
+  test('voltar para a aba com acesso inalterado conserva o stream aberto', async () => {
+    renderHook(() => useMarketTick('PETR4'), { wrapper: MarketStreamProvider })
+    await waitFor(() => expect(streams).toHaveLength(1))
+    await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(streams).toHaveLength(1)
+    expect(streams[0].signal.aborted).toBe(false)
+  })
+
+  test('comentário inicial seguido de erro não zera o backoff', async () => {
+    jest.useFakeTimers()
+    renderHook(() => useMarketTick('PETR4'), { wrapper: MarketStreamProvider })
+    await act(async () => {})
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await act(async () => {
+        streams[attempt].push(': connected\n\nevent: error\ndata: {}\n\n')
+        streams[attempt].end()
       })
-    })
+      await act(async () => jest.advanceTimersByTimeAsync(1_500))
+      expect(streams).toHaveLength(2)
+    }
+    await act(async () => jest.advanceTimersByTimeAsync(1_500))
+    expect(streams).toHaveLength(3)
+  })
 
-    test('BUFFERING mantém último tick conhecido como stale', async () => {
-      const { result } = renderHook(() => useMarketTick('PETR4'))
-      await waitFor(() => expect(MockEventSource.instances.length).toBe(1))
-      const es = MockEventSource.instances[0]
-      act(() => es.emitOpen())
+  test('dois 401 seguidos encerram as tentativas automáticas', async () => {
+    jest.useFakeTimers()
+    failures = [401, 401]
+    const { result } = renderHook(() => useMarketTick('PETR4'), { wrapper: MarketStreamProvider })
+    await act(async () => jest.advanceTimersByTimeAsync(90_000))
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+    expect(result.current.connectionState).toBe('closed')
+  })
 
-      act(() =>
-        es.emitMessage(
-          tickPayload([
-            { ticker: 'PETR4', state: 'LIVE', delayed: false, delayMs: 0, price: 29, changePercent: 1, timestamp: Date.now(), snapshotAgeMs: 0 },
-          ])
-        )
-      )
+  test('429 respeita Retry-After inclusive no botão de reconectar', async () => {
+    jest.useFakeTimers()
+    failures = [429]
+    const { result } = renderHook(() => useMarketTick('PETR4'), { wrapper: MarketStreamProvider })
+    await act(async () => {})
+    act(() => result.current.reconnect())
+    await act(async () => jest.advanceTimersByTimeAsync(14_999))
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    await act(async () => jest.advanceTimersByTimeAsync(1))
+    expect(result.current.connectionState).toBe('open')
+    expect(streams).toHaveLength(1)
+  })
 
-      act(() =>
-        es.emitMessage(
-          tickPayload([
-            { ticker: 'PETR4', state: 'BUFFERING', delayed: true, delayMs: 3_600_000, price: null, changePercent: null, timestamp: null, snapshotAgeMs: null },
-          ])
-        )
-      )
+  test('logout verificado no bridge fecha SSE e limpa as cotações', async () => {
+    const { result } = renderHook(() => useMarketTick('PETR4'), { wrapper: MarketStreamProvider })
+    await waitFor(() => expect(streams).toHaveLength(1))
+    await act(async () => streams[0].push(frame(tick('PETR4', 29))))
+    bridgeStatus = 401
+    await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+    expect(streams[0].signal.aborted).toBe(true)
+    expect(result.current.connectionState).toBe('closed')
+    expect(result.current.tick).toBeNull()
+  })
 
-      await waitFor(() => expect(result.current.isBuffering).toBe(true))
-      expect(result.current.tick).toMatchObject({
-        lastPrice: 29,
-        state: 'BUFFERING',
-        isStale: true,
-      })
-    })
+  test('ciclo de quatro minutos renova e encerra a conexão anterior', async () => {
+    jest.useFakeTimers()
+    const { result } = renderHook(() => useMarketTick('PETR4'), { wrapper: MarketStreamProvider })
+    await act(async () => {})
+    const before = streams[0]
+    for (let heartbeat = 0; heartbeat < 15; heartbeat++) {
+      await act(async () => jest.advanceTimersByTimeAsync(15_000))
+      await act(async () => before.push(': heartbeat\n\n'))
+    }
+    expect(streams).toHaveLength(1)
+    await act(async () => jest.advanceTimersByTimeAsync(15_000))
+    expect(streams).toHaveLength(2)
+    expect(before.signal.aborted).toBe(true)
+    expect(result.current.connectionState).toBe('open')
   })
 })
