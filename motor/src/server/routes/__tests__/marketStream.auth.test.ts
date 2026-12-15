@@ -6,6 +6,7 @@ import { handleMarketStream } from '../marketStream'
 import { RedisClientService } from '../../../services/RedisClientService'
 import { PriceBuffer } from '../../../lib/PriceBuffer'
 import type Redis from 'ioredis'
+import { activeSseConnections } from '../../sseConnectionLimiter'
 
 jest.mock('../../../services/RedisClientService')
 
@@ -40,7 +41,10 @@ describe('marketStream auth gate + delay', () => {
     await new Promise<void>((resolve) => app.listen(0, '127.0.0.1', resolve))
   })
 
-  afterAll(() => new Promise<void>((resolve) => app.close(() => resolve())))
+  afterAll(() => new Promise<void>((resolve) => {
+    app.close(() => resolve())
+    app.closeAllConnections()
+  }))
 
   beforeEach(async () => {
     fakeSubscriber = createFakeSubscriber()
@@ -50,7 +54,7 @@ describe('marketStream auth gate + delay', () => {
   })
 
   function makeToken(planType: string, overrides?: object) {
-    return jwt.sign({ sub: 'u1', planType, ...overrides }, SECRET)
+    return jwt.sign({ sub: 'u1', planType, ...overrides }, SECRET, { expiresIn: '5m' })
   }
 
   function requestStream(token?: string) {
@@ -76,11 +80,54 @@ describe('marketStream auth gate + delay', () => {
     expect(res.body).toEqual({ error: 'unauthorized', code: 'expired' })
   })
 
+  test('token sem exp -> 401 antes de abrir subscriber', async () => {
+    const res = await requestStream(jwt.sign({ sub: 'u1', planType: 'LENDA' }, SECRET)).timeout(1000)
+    expect(res.status).toBe(401)
+    expect(res.body.code).toBe('invalid_shape')
+  })
+
+  test('preflight do frontend permite Bearer e leitura de Retry-After', async () => {
+    const res = await request(app)
+      .options('/stream/market')
+      .set('Origin', 'https://www.footstock.com.br')
+      .set('Access-Control-Request-Method', 'GET')
+      .set('Access-Control-Request-Headers', 'authorization')
+    expect(res.status).toBe(204)
+    expect(res.headers['access-control-allow-origin']).toBe('https://www.footstock.com.br')
+    expect(res.headers['access-control-allow-headers']).toContain('Authorization')
+    expect(res.headers['access-control-expose-headers']).toContain('Retry-After')
+  })
+
   test('token invalid sig -> 401 code: invalid_sig', async () => {
     const token = jwt.sign({ sub: 'u1', planType: 'CRAQUE' }, 'wrong-secret')
     const res = await requestStream(token)
     expect(res.status).toBe(401)
     expect(res.body).toEqual({ error: 'unauthorized', code: 'invalid_sig' })
+  })
+
+  test('modo Bearer-only rejeita a query e preserva a autenticação por cabeçalho', async () => {
+    const previous = process.env.MOTOR_MARKET_STREAM_ALLOW_QUERY_TOKEN
+    process.env.MOTOR_MARKET_STREAM_ALLOW_QUERY_TOKEN = 'false'
+    try {
+      const token = makeToken('LENDA')
+      const rejected = await request(app).get('/stream/market').query({ token }).timeout(1000)
+      expect(rejected.status).toBe(401)
+      const accepted = await openSseStream(token, (app.address() as import('net').AddressInfo).port)
+      expect(accepted.statusCode).toBe(200)
+      expect(accepted.data).toContain(': connected')
+    } finally {
+      if (previous === undefined) delete process.env.MOTOR_MARKET_STREAM_ALLOW_QUERY_TOKEN
+      else process.env.MOTOR_MARKET_STREAM_ALLOW_QUERY_TOKEN = previous
+    }
+  })
+
+  test('encerra SSE e libera o subscriber e a vaga ao expirar o token', async () => {
+    const token = jwt.sign({ sub: 'u1', planType: 'LENDA' }, SECRET, { expiresIn: '2s' })
+    const res = await requestStream(token).timeout(3500)
+    expect(res.status).toBe(200)
+    expect(res.text).toContain(': connected')
+    expect(fakeSubscriber.quit).toHaveBeenCalledTimes(1)
+    expect(activeSseConnections()).toBe(0)
   })
 
   // ─── SSE streaming (conexão http raw para manter keepalive) ─────────────

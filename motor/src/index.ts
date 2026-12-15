@@ -7,6 +7,7 @@ import './config/env'   // fail-fast para variáveis ausentes
 import http from 'http'
 import crypto from 'crypto'
 import { handleMarketStream } from './server/routes/marketStream'
+import { startMarketStreamTelemetry } from './server/marketStreamTelemetry'
 import { handleNewsStream } from './server/routes/newsStream'
 import { verifyJwt, extractTokenFromRequest } from './lib/auth'
 import { registerAllJobs, startScheduler } from './scheduler'
@@ -134,6 +135,7 @@ const healthServer = http.createServer(async (req, res) => {
 healthServer.listen(PORT, () => {
   logger.info(`[motor] Health server escutando na porta ${PORT}`)
 })
+const stopMarketStreamTelemetry = startMarketStreamTelemetry(MOTOR_ID)
 
 async function main() {
   logger.info(`[motor] Iniciando instância: ${MOTOR_ID}`)
@@ -305,6 +307,7 @@ async function main() {
   // Graceful shutdown
   const shutdown = async (signal: string) => {
     logger.info(`[motor] Recebido ${signal}. Encerrando...`)
+    stopMarketStreamTelemetry()
     await healthService.publishOffline()
     if (adminChannel) {
       await adminChannel.stop()

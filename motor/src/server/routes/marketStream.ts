@@ -16,6 +16,8 @@ import { DELAY_BY_PLAN } from '../../constants/delays'
 import type { MarketTickEvent, MarketStreamTick, MarketStreamPayload } from '../../types/events.types'
 
 const HEARTBEAT_INTERVAL_MS = 15_000
+const MAX_STREAM_AGE_MS = 5 * 60_000
+let activeMarketStreams = 0
 
 const ALLOWED_ORIGINS = [
   'https://footstock.com.br',
@@ -27,7 +29,7 @@ const ALLOWED_ORIGINS = [
 function isAllowedOrigin(origin: string | undefined): boolean {
   if (!origin) return false
   if (ALLOWED_ORIGINS.includes(origin)) return true
-  if (origin.endsWith('.footstock.com.br')) return true
+  if (origin.startsWith('https://') && origin.endsWith('.footstock.com.br')) return true
   return false
 }
 
@@ -36,6 +38,8 @@ function setCorsHeaders(res: ServerResponse, origin: string | undefined): void {
   res.setHeader('Access-Control-Allow-Origin', allowOrigin)
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS')
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
+  res.setHeader('Access-Control-Expose-Headers', 'Retry-After')
+  res.setHeader('Vary', 'Origin')
 }
 
 export function handleMarketStream(req: IncomingMessage, res: ServerResponse): void {
@@ -56,10 +60,16 @@ export function handleMarketStream(req: IncomingMessage, res: ServerResponse): v
   }
 
   // ─── Auth gate (item 006) ────────────────────────────────────────────────
-  let payload: { planType: 'JOGADOR' | 'CRAQUE' | 'LENDA' }
+  const fromBearer = req.headers.authorization?.startsWith('Bearer ') ?? false
+  const allowQueryToken = process.env.MOTOR_MARKET_STREAM_ALLOW_QUERY_TOKEN !== 'false'
+  let payload: ReturnType<typeof verifyJwt>
   try {
-    payload = verifyJwt(extractTokenFromRequest(req))
+    payload = verifyJwt(fromBearer || allowQueryToken ? extractTokenFromRequest(req) : null)
+    if (!Number.isSafeInteger(payload.exp)) {
+      throw new JwtVerifyError('invalid_shape', 'Invalid expiration for market stream')
+    }
   } catch (e) {
+    motorMetrics.inc('market_stream_unauthorized_total')
     setCorsHeaders(res, origin)
     res.writeHead(401, { 'Content-Type': 'application/json' })
     res.end(
@@ -75,12 +85,16 @@ export function handleMarketStream(req: IncomingMessage, res: ServerResponse): v
 
   // S6: cap global de conexoes SSE (apos auth, antes de aceitar). 429 se esgotado.
   if (!tryAcquireSseSlot()) {
+    motorMetrics.inc('market_stream_limited_total')
     setCorsHeaders(res, origin)
     res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '5' })
     res.end(JSON.stringify({ error: 'too_many_connections' }))
     return
   }
 
+  const openedAt = Date.now()
+  const expiresAt = Math.min(payload.exp * 1000, openedAt + MAX_STREAM_AGE_MS)
+  motorMetrics.inc(fromBearer ? 'market_stream_bearer_total' : 'market_stream_query_total')
   setCorsHeaders(res, origin)
 
   const headers: Record<string, string> = {
@@ -101,16 +115,21 @@ export function handleMarketStream(req: IncomingMessage, res: ServerResponse): v
     releaseSseSlot()
     return
   }
+  motorMetrics.setGauge('market_stream_active_total', ++activeMarketStreams)
 
   let closed = false
   let subscriber: ReturnType<typeof RedisClientService.createSubscriber> | null = null
   let heartbeat: ReturnType<typeof setInterval> | null = null
+  const expiry = setTimeout(cleanup, Math.max(0, expiresAt - Date.now()))
   const priceBuffer = new PriceBuffer()
 
   function cleanup(): void {
     if (closed) return
     closed = true
     releaseSseSlot()  // S6: devolve o slot adquirido (cleanup roda uma unica vez)
+    clearTimeout(expiry)
+    motorMetrics.setGauge('market_stream_active_total', --activeMarketStreams)
+    motorMetrics.observe('market_stream_duration_ms', Date.now() - openedAt)
     if (heartbeat) {
       clearInterval(heartbeat)
       heartbeat = null
@@ -134,7 +153,7 @@ export function handleMarketStream(req: IncomingMessage, res: ServerResponse): v
   }, HEARTBEAT_INTERVAL_MS)
 
   // Cleanup quando cliente desconecta
-  req.on('close', cleanup)
+  res.on('close', cleanup)
   req.on('error', cleanup)
   res.on('error', cleanup)
 
@@ -144,6 +163,7 @@ export function handleMarketStream(req: IncomingMessage, res: ServerResponse): v
     subscriber.on('error', (err: Error) => {
       logger.error('[marketStream] Redis subscriber error:', err.message)
       if (!closed) {
+        motorMetrics.inc('market_stream_redis_errors_total')
         try {
           res.write(`event: error\ndata: ${JSON.stringify({ code: 'STREAM_UNAVAILABLE', message: 'Serviço de streaming temporariamente indisponível.' })}\n\n`)
         } catch { /* noop */ }
@@ -201,6 +221,10 @@ export function handleMarketStream(req: IncomingMessage, res: ServerResponse): v
           })
         }
 
+        if (closed || Date.now() >= expiresAt) {
+          cleanup()
+          return
+        }
         if (streamTicks.length > 0) {
           motorMetrics.inc('market_stream_tick_emitted_total', streamTicks.length)
           const output: MarketStreamPayload = {
@@ -225,6 +249,7 @@ export function handleMarketStream(req: IncomingMessage, res: ServerResponse): v
     subscriber.subscribe(REDIS_CHANNELS.MARKET_TICK).catch((err: unknown) => {
       logger.error('[marketStream] Falha ao subscrever no Redis:', err instanceof Error ? err.message : err)
       if (!closed) {
+        motorMetrics.inc('market_stream_redis_errors_total')
         try {
           res.write(`event: error\ndata: ${JSON.stringify({ code: 'STREAM_UNAVAILABLE', message: 'Serviço de streaming indisponível.' })}\n\n`)
         } catch { /* noop */ }
@@ -233,6 +258,7 @@ export function handleMarketStream(req: IncomingMessage, res: ServerResponse): v
     })
   } catch (err) {
     logger.error('[marketStream] Erro ao inicializar subscriber:', err instanceof Error ? err.message : err)
+    motorMetrics.inc('market_stream_redis_errors_total')
     cleanup()
   }
 }

@@ -95,6 +95,10 @@ jest.mock('../server/routes/marketStream', () => ({
   handleMarketStream: jest.fn(),
 }))
 
+jest.mock('../server/marketStreamTelemetry', () => ({
+  startMarketStreamTelemetry: jest.fn(() => jest.fn()),
+}))
+
 jest.mock('../server/routes/newsStream', () => ({
   handleNewsStream: jest.fn(),
 }))

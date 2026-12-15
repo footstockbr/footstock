@@ -14,6 +14,13 @@ export const REQUIRED_METRICS = [
   'market_stream_buffering_total',
   'market_stream_delay_fallback_blocked_total',
   'market_stream_snapshot_age_ms',
+  'market_stream_bearer_total',
+  'market_stream_query_total',
+  'market_stream_active_total',
+  'market_stream_limited_total',
+  'market_stream_unauthorized_total',
+  'market_stream_redis_errors_total',
+  'market_stream_duration_ms',
 ] as const
 
 export type RequiredMetricName = (typeof REQUIRED_METRICS)[number]
